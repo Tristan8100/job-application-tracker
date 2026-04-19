@@ -3,20 +3,128 @@
 import { createClient } from '@/utils/supabase/server'
 import { revalidatePath } from 'next/cache'
 
-export async function getApplications() {
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export type ApplicationsParams = {
+  search?: string
+  status?: string
+  dateFrom?: string
+  dateTo?: string
+  page?: number
+  pageSize?: number
+}
+
+export type ApplicationsResult = {
+  data: any[]
+  total: number
+}
+
+export type StatCounts = {
+  total: number
+  today: number
+  applied: number
+  interview: number
+  offer: number
+  rejected: number
+  ghosted: number
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+export async function getApplications(params: ApplicationsParams = {}): Promise<ApplicationsResult> {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
-  if (!user) return []
+  if (!user) return { data: [], total: 0 }
 
-  const { data, error } = await supabase
-    .from('applications')
-    .select('*, application_images(*)')
-    .eq('user_id', user.id)
-    .order('created_at', { ascending: false })
+  const search   = params.search   ?? ''
+  const status   = params.status   ?? 'All'
+  const dateFrom = params.dateFrom ?? ''
+  const dateTo   = params.dateTo   ?? ''
+  const page     = params.page     ?? 1
+  const pageSize = params.pageSize ?? 10
 
-  if (error) throw new Error(error.message)
-  return data
+  // Build shared filter helper to avoid duplicating conditions
+  const applyFilters = (q: any) => {
+    if (search.trim()) {
+      q = q.or(`company_name.ilike.%${search}%,job_title.ilike.%${search}%,origin.ilike.%${search}%`)
+    }
+    if (status && status !== 'All') {
+      q = q.eq('status', status)
+    }
+    if (dateFrom) {
+      q = q.gte('created_at', `${dateFrom}T00:00:00`)
+      q = q.lte('created_at', dateTo ? `${dateTo}T23:59:59` : `${dateFrom}T23:59:59`)
+    }
+    return q
+  }
+
+  const countQuery = applyFilters(
+    supabase.from('applications').select('*', { count: 'exact', head: true }).eq('user_id', user.id)
+  )
+
+  const from = (page - 1) * pageSize
+  const dataQuery = applyFilters(
+    supabase
+      .from('applications')
+      .select('*, application_images(*)')
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false })
+  ).range(from, from + pageSize - 1)
+
+  const [{ count, error: countError }, { data, error: dataError }] = await Promise.all([
+    countQuery,
+    dataQuery,
+  ])
+
+  if (countError) throw new Error(countError.message)
+  if (dataError)  throw new Error(dataError.message)
+
+  return { data: data ?? [], total: count ?? 0 }
 }
+
+export async function getApplicationStats(): Promise<StatCounts> {
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) return { total: 0, today: 0, applied: 0, interview: 0, offer: 0, rejected: 0, ghosted: 0 }
+
+  const todayStart = new Date()
+  todayStart.setHours(0, 0, 0, 0)
+  const todayEnd = new Date()
+  todayEnd.setHours(23, 59, 59, 999)
+
+  const byStatus = (s: string) =>
+    supabase.from('applications').select('*', { count: 'exact', head: true }).eq('user_id', user.id).eq('status', s)
+
+  const [total, today, applied, interview, offer, rejected, ghosted] = await Promise.all([
+    supabase.from('applications').select('*', { count: 'exact', head: true }).eq('user_id', user.id),
+    supabase.from('applications').select('*', { count: 'exact', head: true }).eq('user_id', user.id)
+      .gte('created_at', todayStart.toISOString())
+      .lte('created_at', todayEnd.toISOString()),
+    byStatus('Applied'),
+    byStatus('Interview'),
+    byStatus('Offer'),
+    byStatus('Rejected'),
+    byStatus('Ghosted'),
+  ])
+
+  return {
+    total:     total.count     ?? 0,
+    today:     today.count     ?? 0,
+    applied:   applied.count   ?? 0,
+    interview: interview.count ?? 0,
+    offer:     offer.count     ?? 0,
+    rejected:  rejected.count  ?? 0,
+    ghosted:   ghosted.count   ?? 0,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mutations (unchanged)
+// ---------------------------------------------------------------------------
 
 export async function createApplication(formData: {
   company_name: string
@@ -92,7 +200,6 @@ export async function updateApplication(id: string, formData: {
 
   if (error) throw new Error(error.message)
 
-  // Delete removed images from storage + DB
   if (formData.deletedImagePaths.length > 0) {
     await supabase.storage
       .from('application-images')
@@ -104,8 +211,6 @@ export async function updateApplication(id: string, formData: {
       .delete()
       .in('id', formData.deletedImageIds)
   }
-
-  // Insert new images
   if (formData.newImageFiles.length > 0) {
     await supabase
       .from('application_images')
@@ -124,7 +229,6 @@ export async function deleteApplication(id: string) {
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) throw new Error('Not authenticated')
 
-  // Get all image paths first to remove from storage
   const { data: images } = await supabase
     .from('application_images')
     .select('path')
